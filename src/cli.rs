@@ -182,7 +182,21 @@ fn execute(mut args: Args) -> i32 {
         return crate::watch::run(interval, &querier, options, ids.as_deref(), debug);
     }
 
-    let stats = match GpuStatCollection::new_query(&querier, ids.as_deref(), debug) {
+    // The JSON dump renders no table, so it needs no CPU percentage; skipping
+    // the second CPU sample is what makes a one-shot query fast for the scripts
+    // that only read a field or two. Plain `--json` keeps the process list (it
+    // is the dump-everything form), but `--no-processes` suppresses it in JSON
+    // exactly as it does in the table: it means "do not collect processes", not
+    // merely "do not draw them".
+    let want_processes = !json || options.show_processes;
+    let resample = !json && options.show_full_cmd;
+    let stats = match GpuStatCollection::new_query(
+        &querier,
+        ids.as_deref(),
+        want_processes,
+        resample,
+        debug,
+    ) {
         Ok(stats) => stats,
         Err(error) => return report(format!("could not query devices: {error}"), &options),
     };

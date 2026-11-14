@@ -1,6 +1,6 @@
 [package]
 name = "gpustat-rs"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 description = "Monitor NVIDIA GPU temperature, memory and process usage"
 authors = ["zydou <git@zydou.me>"]
@@ -21,7 +21,11 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+chrono = { version = "0.4", default-features = false, features = [
+  "std",
+  "clock",
+  "serde",
+] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 libc = "0.2"
 nvml-wrapper = "0.13"

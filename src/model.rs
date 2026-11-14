@@ -97,6 +97,13 @@ impl Log {
         self.messages.push(message.into());
     }
 
+    /// Fold another log's messages into this one, keeping order.
+    ///
+    /// Parallel device queries each collect their own log and hand it back here.
+    pub fn merge(&mut self, other: Log) {
+        self.messages.extend(other.messages);
+    }
+
     /// Print each distinct message once, with how often it happened.
     pub fn report(&self) {
         let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -121,9 +128,15 @@ impl Log {
 impl GpuStatCollection {
     /// Query every requested GPU through `querier`, or every device when
     /// `ids` is `None`.
+    ///
+    /// `want_processes` skips the per-process NVML calls when the caller will
+    /// not show them. `resample` is the second CPU sample: it costs a short
+    /// sleep, so callers that do not render a CPU percentage turn it off.
     pub fn new_query(
         querier: &dyn Querier,
         ids: Option<&[i32]>,
+        want_processes: bool,
+        resample: bool,
         debug: bool,
     ) -> Result<Self, NvmlError> {
         let mut log = Log::default();
@@ -131,20 +144,34 @@ impl GpuStatCollection {
             // Explicit ids are used as given; their validity is per-device.
             Some(ids) => {
                 let mut gpus = Vec::with_capacity(ids.len());
-                query_devices(querier, ids.iter().copied(), &mut gpus, &mut log);
+                query_devices(
+                    querier,
+                    ids.iter().copied(),
+                    want_processes,
+                    &mut gpus,
+                    &mut log,
+                );
                 gpus
             }
             None => {
                 let count = querier.device_count()?;
                 let mut gpus = Vec::with_capacity(count as usize);
-                query_devices(querier, 0..count as i32, &mut gpus, &mut log);
+                query_devices(
+                    querier,
+                    0..count as i32,
+                    want_processes,
+                    &mut gpus,
+                    &mut log,
+                );
                 gpus
             }
         };
 
         // A CPU percentage is a delta between two samples, so the second one
         // has to wait a little.
-        resample_cpu(&mut gpus);
+        if resample {
+            resample_cpu(&mut gpus);
+        }
 
         process::clean();
 
@@ -190,28 +217,59 @@ impl GpuStatCollection {
 
 /// Query each index, appending a failed one as a row that carries the error
 /// message where the device name would go.
-fn query_devices<I>(querier: &dyn Querier, ids: I, gpus: &mut Vec<GpuStat>, log: &mut Log)
-where
+///
+/// The devices are independent, so each is queried on its own thread and the
+/// results are collected in index order; the order of a table is the device
+/// order, not which query finished first. Each thread keeps its own log so the
+/// shared one is not contended, and the logs are folded back in index order.
+fn query_devices<I>(
+    querier: &dyn Querier,
+    ids: I,
+    want_processes: bool,
+    gpus: &mut Vec<GpuStat>,
+    log: &mut Log,
+) where
     I: IntoIterator<Item = i32>,
 {
-    for index in ids {
-        match querier.gpu_info(index, log) {
-            Ok(info) => gpus.push(GpuStat {
-                info,
-                available: true,
-            }),
-            Err(error) => {
-                log.add(format!("GPU {index}: {error}"));
-                gpus.push(GpuStat {
-                    info: GpuInfo {
-                        index,
-                        name: error.to_string(),
-                        ..Default::default()
-                    },
-                    available: false,
-                });
-            }
-        }
+    let ids: Vec<i32> = ids.into_iter().collect();
+    let queries = ids.len();
+    let results: Vec<(GpuStat, Log)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .into_iter()
+            .map(|index| {
+                scope.spawn(move || {
+                    let mut log = Log::default();
+                    let stat = match querier.gpu_info(index, want_processes, &mut log) {
+                        Ok(info) => GpuStat {
+                            info,
+                            available: true,
+                        },
+                        Err(error) => {
+                            log.add(format!("GPU {index}: {error}"));
+                            GpuStat {
+                                info: GpuInfo {
+                                    index,
+                                    name: error.to_string(),
+                                    ..Default::default()
+                                },
+                                available: false,
+                            }
+                        }
+                    };
+                    (stat, log)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    debug_assert_eq!(results.len(), queries);
+
+    for (stat, thread_log) in results {
+        log.merge(thread_log);
+        gpus.push(stat);
     }
 }
 

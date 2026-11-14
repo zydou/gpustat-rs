@@ -15,9 +15,16 @@ use crate::process;
 use crate::util::{MB, basename};
 
 /// What a device backend must provide to fill the model.
-pub trait Querier {
+///
+/// `Sync` lets the one-shot query fan each device out to its own thread.
+pub trait Querier: Sync {
     fn device_count(&self) -> Result<u32, NvmlError>;
-    fn gpu_info(&self, index: i32, log: &mut Log) -> Result<GpuInfo, NvmlError>;
+    fn gpu_info(
+        &self,
+        index: i32,
+        want_processes: bool,
+        log: &mut Log,
+    ) -> Result<GpuInfo, NvmlError>;
     fn driver_version(&self, log: &mut Log) -> Option<String>;
 }
 
@@ -103,7 +110,12 @@ impl Querier for NvmlQuerier {
         self.nvml.device_count()
     }
 
-    fn gpu_info(&self, index: i32, log: &mut Log) -> Result<GpuInfo, NvmlError> {
+    fn gpu_info(
+        &self,
+        index: i32,
+        want_processes: bool,
+        log: &mut Log,
+    ) -> Result<GpuInfo, NvmlError> {
         let device = self.nvml.device_by_index(index as u32)?;
 
         // Without a name or a UUID there is no device to describe, so these
@@ -151,34 +163,39 @@ impl Querier for NvmlQuerier {
         .map(|milliwatts| milliwatts / 1000);
 
         // A process may show up in both the compute and the graphics list, and
-        // it is displayed once.
+        // it is displayed once. Skipped entirely when the caller will not show
+        // processes, except on integrated memory, where the per-process figures
+        // are the only source of a used total.
+        let want_processes = want_processes || memory_unified;
         let mut seen = Vec::new();
         let mut listed = false;
         let mut processes = Vec::new();
-        for (call, result) in [
-            (
-                "nvmlDeviceGetComputeRunningProcesses",
-                device.running_compute_processes(),
-            ),
-            (
-                "nvmlDeviceGetGraphicsRunningProcesses",
-                device.running_graphics_processes(),
-            ),
-        ] {
-            match result {
-                Ok(entries) => {
-                    listed = true;
-                    for entry in entries {
-                        if seen.contains(&entry.pid) {
-                            continue;
-                        }
-                        seen.push(entry.pid);
-                        if let Some(info) = process_info(entry) {
-                            processes.push(info);
+        if want_processes {
+            for (call, result) in [
+                (
+                    "nvmlDeviceGetComputeRunningProcesses",
+                    device.running_compute_processes(),
+                ),
+                (
+                    "nvmlDeviceGetGraphicsRunningProcesses",
+                    device.running_graphics_processes(),
+                ),
+            ] {
+                match result {
+                    Ok(entries) => {
+                        listed = true;
+                        for entry in entries {
+                            if seen.contains(&entry.pid) {
+                                continue;
+                            }
+                            seen.push(entry.pid);
+                            if let Some(info) = process_info(entry) {
+                                processes.push(info);
+                            }
                         }
                     }
+                    Err(error) => log.add(format!("{call}: {error}")),
                 }
-                Err(error) => log.add(format!("{call}: {error}")),
             }
         }
         let processes = listed.then_some(processes);

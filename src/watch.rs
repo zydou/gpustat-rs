@@ -29,9 +29,14 @@ pub fn run(
     let mut options = options;
     options.eol = palette::CLEAR_LINE;
 
+    let want_processes = options.show_processes;
+    let resample = options.show_full_cmd;
+
     let mut due = Instant::now();
     loop {
-        if let Ok(stats) = GpuStatCollection::new_query(querier, ids, debug) {
+        if let Ok(stats) =
+            GpuStatCollection::new_query(querier, ids, want_processes, resample, debug)
+        {
             // The same rule as a one-shot query: a named index never turns into
             // a device for the rest of this process, so fail rather than
             // redrawing an all-missing table forever.
